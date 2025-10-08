@@ -8,7 +8,7 @@ import math
 # ========== MODEL DEFINITION ==========
 
 class TokenMixer(nn.Module):
-    """Cross-token communication via self-attention"""
+    """Cross-token communication via CAUSAL self-attention"""
     def __init__(self, d_model, n_heads=4, dropout=0.1):
         super().__init__()
         self.attn = nn.MultiheadAttention(d_model, n_heads, dropout=dropout, batch_first=True)
@@ -16,7 +16,11 @@ class TokenMixer(nn.Module):
         self.dropout = nn.Dropout(dropout)
         
     def forward(self, x):
-        attn_out, _ = self.attn(x, x, x, need_weights=False)
+        # CRITICAL: Create causal mask so tokens can't see the future
+        seq_len = x.size(1)
+        causal_mask = torch.triu(torch.ones(seq_len, seq_len, device=x.device), diagonal=1).bool()
+        
+        attn_out, _ = self.attn(x, x, x, attn_mask=causal_mask, need_weights=False)
         return self.norm(x + self.dropout(attn_out))
 
 class Router(nn.Module):
@@ -217,6 +221,8 @@ def train_epoch(model, dataloader, optimizer, device, epoch):
     total_main = 0
     total_aux = 0
     total_halt = 0
+    correct = 0
+    total = 0
     
     for batch_idx, (x, y) in enumerate(dataloader):
         x, y = x.to(device), y.to(device)
@@ -234,16 +240,27 @@ def train_epoch(model, dataloader, optimizer, device, epoch):
         total_aux += aux_loss.item()
         total_halt += halt_loss.item()
         
+        # Track accuracy
+        with torch.no_grad():
+            pred = outputs['logits'].argmax(dim=-1)
+            correct += (pred == y).sum().item()
+            total += y.numel()
+        
         if batch_idx % 100 == 0:
+            acc = 100.0 * correct / total
+            perplexity = math.exp(total_main / (batch_idx + 1))
             print(f"Epoch {epoch} [{batch_idx}/{len(dataloader)}] "
                   f"Loss: {loss.item():.4f} (main: {main_loss.item():.4f}, "
-                  f"aux: {aux_loss.item():.4f}, halt: {halt_loss.item():.4f})")
+                  f"aux: {aux_loss.item():.4f}, halt: {halt_loss.item():.4f}) "
+                  f"Acc: {acc:.2f}% PPL: {perplexity:.2f}")
     
     n = len(dataloader)
-    return total_loss/n, total_main/n, total_aux/n, total_halt/n
+    acc = 100.0 * correct / total
+    perplexity = math.exp(total_main / n)
+    return total_loss/n, total_main/n, total_aux/n, total_halt/n, acc, perplexity
 
 @torch.no_grad()
-def generate(model, tokenizer, prompt, max_new_tokens=200, temperature=0.8, device='cuda'):
+def generate(model, tokenizer, prompt, max_new_tokens=200, temperature=0.8, top_p=0.95, device='cuda'):
     model.eval()
     tokens = tokenizer.encode(prompt)
     tokens = torch.tensor(tokens, dtype=torch.long).unsqueeze(0).to(device)
@@ -254,6 +271,21 @@ def generate(model, tokenizer, prompt, max_new_tokens=200, temperature=0.8, devi
         
         outputs = model(tokens)
         logits = outputs['logits'][:, -1, :] / temperature
+        
+        # Top-p (nucleus) sampling
+        probs = F.softmax(logits, dim=-1)
+        sorted_probs, sorted_indices = torch.sort(probs, descending=True, dim=-1)
+        cumsum_probs = torch.cumsum(sorted_probs, dim=-1)
+        
+        # Remove tokens with cumulative probability above the threshold
+        sorted_indices_to_remove = cumsum_probs > top_p
+        sorted_indices_to_remove[..., 1:] = sorted_indices_to_remove[..., :-1].clone()
+        sorted_indices_to_remove[..., 0] = 0
+        
+        # Scatter back to original indexing
+        indices_to_remove = sorted_indices_to_remove.scatter(1, sorted_indices, sorted_indices_to_remove)
+        logits[indices_to_remove] = float('-inf')
+        
         probs = F.softmax(logits, dim=-1)
         next_token = torch.multinomial(probs, num_samples=1)
         tokens = torch.cat([tokens, next_token], dim=1)
@@ -265,7 +297,7 @@ def generate(model, tokenizer, prompt, max_new_tokens=200, temperature=0.8, devi
 
 def main():
     # Setup
-    device = 'cuda' if torch.cuda.is_available() else 'mps' if torch.mps.is_available() else 'cpu'
+    device = 'cuda' if torch.cuda.is_available() else 'cpu'
     print(f"Using device: {device}")
     
     # Download data
@@ -283,32 +315,32 @@ def main():
     train_text = text[:split_idx]
     val_text = text[split_idx:]
     
-    # Create datasets
+    # Create datasets with smaller batch size
     seq_len = 128
     train_dataset = ShakespeareDataset(train_text, tokenizer, seq_len)
     val_dataset = ShakespeareDataset(val_text, tokenizer, seq_len)
     
-    train_loader = DataLoader(train_dataset, batch_size=32, shuffle=True, num_workers=0)
-    val_loader = DataLoader(val_dataset, batch_size=32, shuffle=False, num_workers=0)
+    train_loader = DataLoader(train_dataset, batch_size=64, shuffle=True, num_workers=0)
+    val_loader = DataLoader(val_dataset, batch_size=64, shuffle=False, num_workers=0)
     
     print(f"Training batches: {len(train_loader)}, Validation batches: {len(val_loader)}")
     
-    # Create model
+    # Create model with LESS aggressive settings
     model = RecursiveMixtureOfDepths(
         vocab_size=tokenizer.vocab_size,
         d_model=256,
-        n_layers=3,
-        n_recursions=4,
-        n_improvements=3,
-        capacity_ratio=0.4,
-        dropout=0.1
+        n_layers=2,  # Fewer layers
+        n_recursions=3,  # Fewer recursions
+        n_improvements=2,  # Fewer improvement steps
+        capacity_ratio=0.7,  # Process MORE tokens (70% instead of 40%)
+        dropout=0.2  # More dropout to prevent overfitting
     ).to(device)
     
     total_params = sum(p.numel() for p in model.parameters())
     print(f"Total parameters: {total_params:,}")
     
-    # Optimizer
-    optimizer = torch.optim.AdamW(model.parameters(), lr=3e-4, weight_decay=0.01)
+    # Optimizer with LOWER learning rate
+    optimizer = torch.optim.AdamW(model.parameters(), lr=1e-4, weight_decay=0.01)
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=10)
     
     # Training loop
@@ -316,21 +348,24 @@ def main():
     for epoch in range(n_epochs):
         print(f"\n{'='*60}\nEpoch {epoch+1}/{n_epochs}\n{'='*60}")
         
-        train_loss, train_main, train_aux, train_halt = train_epoch(
+        train_loss, train_main, train_aux, train_halt, train_acc, train_ppl = train_epoch(
             model, train_loader, optimizer, device, epoch+1
         )
         
         print(f"\nTrain Loss: {train_loss:.4f} "
               f"(main: {train_main:.4f}, aux: {train_aux:.4f}, halt: {train_halt:.4f})")
+        print(f"Train Accuracy: {train_acc:.2f}% | Perplexity: {train_ppl:.2f}")
         
         scheduler.step()
         
-        # Generate sample
-        if (epoch + 1) % 2 == 0:
+        # Generate sample every epoch
+        #if (epoch + 1) % 1 == 0:
+        if True:
             print("\n" + "="*60)
             print("Generated sample:")
             print("="*60)
-            sample = generate(model, tokenizer, "ROMEO:\n", max_new_tokens=300, device=device)
+            sample = generate(model, tokenizer, "ROMEO:\n", max_new_tokens=200, 
+                            temperature=1.0, device=device)  # Higher temperature
             print(sample)
             print("="*60)
     
@@ -348,7 +383,8 @@ def main():
     for prompt in prompts:
         print(f"\nPrompt: {prompt}")
         print("-" * 60)
-        sample = generate(model, tokenizer, prompt, max_new_tokens=200, device=device)
+        sample = generate(model, tokenizer, prompt, max_new_tokens=200, 
+                         temperature=0.9, top_p=0.95, device=device)
         print(sample)
         print()
 
